@@ -18,6 +18,7 @@ import { palettes, themeColors } from '../shared/themes'
 import { XCapture } from './x-capture'
 import { AutoCollector } from './auto-collect'
 import { addRecovery, clearRecoveries, pendingRecoveries } from './recovery'
+import { DiagnosticsLog, RecoveryLimiter, showWindow } from './window-ops'
 import { trayIcon16, trayIcon32 } from './tray-icon'
 import { trayTemplate18, trayTemplate36 } from './tray-template'
 
@@ -27,6 +28,32 @@ let tray: Tray | undefined
 let quitting = false
 let closing = false
 let rendererDirty = false
+let diagnostics: DiagnosticsLog | undefined
+const recoveryLimiter = new RecoveryLimiter()
+let unresponsiveTimer: ReturnType<typeof setTimeout> | undefined
+let unresponsivePromptOpen = false
+
+async function loadMainWindow() {
+  if (!win || win.isDestroyed()) return
+  if (process.env.ELECTRON_RENDERER_URL) await win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  else await win.loadFile(path.join(dir, '../renderer/index.html'))
+}
+
+async function reloadMainWindow(source: 'manual' | 'unresponsive', skipSaveCheck = false) {
+  if (!win || win.isDestroyed() || quitting || closing) return
+  closing = true
+  try {
+    if (!skipSaveCheck && rendererDirty) await ensureSaved()
+    rendererDirty = false
+    diagnostics?.record({ event: source === 'manual' ? 'manual-reload' : 'auto-reload', reason: source })
+    if (win.webContents.isCrashed() || !win.webContents.getURL()) await loadMainWindow()
+    else win.webContents.reloadIgnoringCache()
+  } catch {
+    showWindow(win)
+  } finally {
+    closing = false
+  }
+}
 async function flushWindow(recover = false) {
   if (!win || win.isDestroyed()) return
   await new Promise<void>((resolve, reject) => {
@@ -239,14 +266,23 @@ async function dispatch(method: string, args: unknown[]) {
   throw new Error('不支持的操作')
 }
 // Acquire before opening files or SQLite, including when launched from another build directory.
+if (process.env.XMEMEORY_DISABLE_GPU === '1') app.disableHardwareAcceleration()
 if (process.env.XMEMEORY_TEST_DATA) app.setPath('userData', process.env.XMEMEORY_TEST_DATA)
 protocol.registerSchemesAsPrivileged([{ scheme: ASSET_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true } }])
 const primaryInstance = app.requestSingleInstanceLock()
 if (!primaryInstance) app.quit()
-app.on('second-instance', () => { if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.show(); win.focus() } })
+app.on('second-instance', () => { showWindow(win) })
+app.on('child-process-gone', (_event, details) => {
+  if (quitting) return
+  diagnostics?.record({ event: 'child-process-gone', processType: details.type, reason: details.reason, exitCode: details.exitCode })
+  if (details.type === 'GPU' && win && !win.isDestroyed() && win.isVisible()) {
+    setTimeout(() => { if (win && !win.isDestroyed()) win.webContents.invalidate() }, 200)
+  }
+})
 app.whenReady().then(async () => {
   if (!primaryInstance) return
   mkdirSync(app.getPath('userData'), { recursive: true })
+  diagnostics = new DiagnosticsLog(path.join(app.getPath('userData'), 'diagnostics.jsonl'), app.getVersion())
   protocol.handle(ASSET_SCHEME, serveAsset)
   settingsFile = path.join(app.getPath('userData'), 'settings.json'); secretsFile = path.join(app.getPath('userData'), 'credentials.bin')
   const stored: Record<string, unknown> = existsSync(settingsFile) ? JSON.parse(readFileSync(settingsFile,'utf8')) : {}
@@ -285,8 +321,60 @@ app.whenReady().then(async () => {
     if (event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || typeof method !== 'string' || !Array.isArray(args)) return { error: '无效调用来源' }
     try { return { value: await dispatch(method, args) } } catch (e) { return { error: e instanceof Error ? e.message.replace(/Bearer\s+\S+/gi, 'Bearer [隐藏]') : '操作失败' } }
   })
-  if (process.env.ELECTRON_RENDERER_URL) await win.loadURL(process.env.ELECTRON_RENDERER_URL)
-  else await win.loadFile(path.join(dir, '../renderer/index.html'))
+  win.webContents.on('render-process-gone', (_event, details) => {
+    if (quitting || details.reason === 'clean-exit') return
+    diagnostics?.record({ event: 'render-process-gone', reason: details.reason, exitCode: details.exitCode })
+    rendererDirty = false
+    if (recoveryLimiter.tryConsume()) {
+      diagnostics?.record({ event: 'auto-reload', reason: details.reason })
+      setTimeout(() => { void loadMainWindow().catch(() => {}) }, 150)
+    } else {
+      diagnostics?.record({ event: 'auto-reload-exhausted', reason: details.reason })
+      if (!win || win.isDestroyed()) return
+      void dialog.showMessageBox(win, {
+        type: 'warning',
+        title: '界面异常中止',
+        message: '页面短时间内多次异常退出，已停止自动重载。',
+        detail: '你的本地 Markdown 文件和资料库未受影响。可以尝试手动重新加载界面，或退出后重新启动。',
+        buttons: ['重新加载界面', '稍后'],
+        defaultId: 0,
+        cancelId: 1
+      }).then(result => {
+        if (result.response === 0) {
+          recoveryLimiter.reset()
+          void loadMainWindow().catch(() => {})
+        }
+      })
+    }
+  })
+  const unresponsiveDelay = Number(process.env.XMEMEORY_UNRESPONSIVE_MS) > 0 ? Number(process.env.XMEMEORY_UNRESPONSIVE_MS) : 5000
+  win.on('unresponsive', () => {
+    if (quitting) return
+    diagnostics?.record({ event: 'window-unresponsive' })
+    clearTimeout(unresponsiveTimer)
+    unresponsiveTimer = setTimeout(() => {
+      if (quitting || closing || unresponsivePromptOpen || !win || win.isDestroyed()) return
+      unresponsivePromptOpen = true
+      void dialog.showMessageBox(win, {
+        type: 'warning',
+        title: '界面暂时无响应',
+        message: 'XMemeory 界面已持续无响应，是否重新加载界面？',
+        detail: rendererDirty
+          ? '当前可能有尚未保存的编辑内容。建议先选择“继续等待”；若长时间无恢复再重新加载。'
+          : '已保存的内容都在本地磁盘中，重新加载不会丢失已保存数据。',
+        buttons: ['继续等待', '重新加载界面'],
+        defaultId: 0,
+        cancelId: 0
+      }).then(result => {
+        if (result.response === 1) void reloadMainWindow('unresponsive', true)
+      }).finally(() => { unresponsivePromptOpen = false })
+    }, unresponsiveDelay)
+  })
+  win.on('responsive', () => {
+    clearTimeout(unresponsiveTimer)
+    diagnostics?.record({ event: 'window-responsive' })
+  })
+  await loadMainWindow()
   const recoveryNotice = path.join(app.getPath('userData'), 'recovery-notice.json')
   const recoveryDir = path.join(app.getPath('userData'), 'recovery')
   const showRecoveryNotice = () => {
@@ -301,20 +389,20 @@ app.whenReady().then(async () => {
   }
   if (startHidden) win.once('show', showRecoveryNotice)
   else showRecoveryNotice()
-  Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'XMemeory', submenu: [{ label: '显示窗口', click: () => win.show() }, { role: 'quit', label: '退出' }] }, { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] }]))
+  Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'XMemeory', submenu: [{ label: '显示窗口', click: () => showWindow(win) }, { label: '重新加载界面', click: () => { void reloadMainWindow('manual') } }, { type: 'separator' }, { role: 'quit', label: '退出' }] }, { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] }]))
   // macOS menu bar icons are monochrome "template" images that the system recolours for light/dark menu bars.
   const mac = process.platform === 'darwin'
   const icon = nativeImage.createFromDataURL(mac ? trayTemplate18 : trayIcon16)
   icon.addRepresentation({ scaleFactor: 2, dataURL: mac ? trayTemplate36 : trayIcon32 })
   if (mac) icon.setTemplateImage(true)
-  tray = new Tray(icon); tray.setToolTip('XMemeory'); tray.setContextMenu(Menu.buildFromTemplate([{ label: '打开 XMemeory', click: () => win.show() }, { label: '退出', click: () => app.quit() }])); tray.on('click', () => win.show())
+  tray = new Tray(icon); tray.setToolTip('XMemeory'); tray.setContextMenu(Menu.buildFromTemplate([{ label: '打开 XMemeory', click: () => showWindow(win) }, { label: '重新加载界面', click: () => { showWindow(win); void reloadMainWindow('manual') } }, { type: 'separator' }, { label: '退出', click: () => app.quit() }])); tray.on('click', () => showWindow(win))
   win.on('close', e => {
     if (quitting) return
     e.preventDefault()
     if (!settings.closeToTray) { app.quit(); return }
     if (closing) return
     closing = true
-    void ensureSaved().then(() => win.hide()).catch(() => { win.show() }).finally(() => { closing = false })
+    void ensureSaved().then(() => win.hide()).catch(() => { showWindow(win) }).finally(() => { closing = false })
   })
   let lastSync = Date.now()
   void runConfiguredStartupSync(sync, settings.repo, settings.branch, secrets.github).finally(() => { lastSync = Date.now() })
@@ -336,13 +424,14 @@ app.on('before-quit', e => {
       for (let waited = 0; sync.running && waited < 15_000; waited += 200) await new Promise(resolve => setTimeout(resolve, 200))
       if (sync.running) throw new Error('同步正在等待 GitHub 响应，请稍后再退出')
     }
-    auto?.dispose(); capture?.pause(); clearInterval(tick)
+    auto?.dispose(); capture?.pause(); clearInterval(tick); clearTimeout(unresponsiveTimer)
     await capture?.shutdown()
+    library?.checkpointIndex()
     // The OS closes SQLite after exit. In-flight archive requests may still finish before exit.
     quitting = true; app.quit()
   // showMessageBox, not showErrorBox: the latter blocks the main thread, so even a system-initiated quit could not proceed.
   })().catch(e => { void dialog.showMessageBox(win, { type: 'warning', title: '尚未退出', message: e instanceof Error ? e.message : '退出前的处理未完成', buttons: ['好'] }) }).finally(() => { closing = false })
 })
 // Clicking the Dock icon brings the window back after it was closed to the menu bar.
-app.on('activate', () => { if (win && !win.isDestroyed()) { win.show(); win.focus() } })
+app.on('activate', () => { showWindow(win) })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !settings?.closeToTray) app.quit() })

@@ -1,5 +1,28 @@
 # ChangeLog
 
+## v0.8.1 窗口唤醒、GPU/渲染异常恢复与本地索引体积治理（2026-12-20）
+
+当前版本功能（相对 v0.8.0 的修复与增强）：
+- **修复最小化后无法从托盘/菜单唤起窗口**：抽象统一窗口唤起函数 `showWindow`（销毁校验 → 最小化先 `restore()` → `show()` → `focus()`），覆盖系统托盘点击、托盘菜单「打开 XMemeory」、应用菜单「显示窗口」、单实例二次启动、`activate` 与保存失败回显。
+- **GPU/渲染异常监听、自动恢复与人工恢复入口**：
+  - 主进程新增 `render-process-gone` 监听（60 秒滑动窗口内最多自动重载 3 次，超限停止循环并弹出非阻塞恢复提示）、`child-process-gone` 监听（GPU 子进程异常退出后延迟触发 `webContents.invalidate()` 重绘窗口）以及 `unresponsive` / `responsive` 检测（持续无响应超过 5 秒弹出非阻塞提示，可选「继续等待」或「重新加载界面」）；
+  - 应用菜单「XMemeory」与系统托盘右键菜单新增 **「重新加载界面」**，有未保存正文时先走既有 `ensureSaved()` 保护流程，不静默丢弃编辑；
+  - 新增本机轻量诊断日志 `diagnostics.jsonl`（位于 `userData` 目录，仅记录时间、版本、事件名与退出原因/码等白名单技术字段，不含笔记内容、路径或凭据；满 512 KiB 自动轮转至 `diagnostics.prev.jsonl`）；
+  - 预留可选环境变量 `XMEMEORY_DISABLE_GPU=1` 供极端显卡驱动异常排查（默认保持硬件加速开启）。
+- **本地 SQLite 索引差量同步与体积膨胀治理**：
+  - 在 `.xmemeory/local/index.sqlite` 新增 `indexed_notes(id, digest)` 元数据表，将 `updateIndex()` 改为按条目摘要差量更新；无变更重启或 `refresh()` 时 0 次重写 FTS5，单条保存 `indexOne()` 同步维护元数据且不执行 `VACUUM`；
+  - 设置 `PRAGMA synchronous=NORMAL` 与 `PRAGMA journal_size_limit=8388608`（8 MiB WAL 截断上限）；首次升级旧索引（缺少 `indexed_notes`）或空闲页/WAL 超阈值时自动执行 FTS5 `optimize`、`VACUUM` 与 `PRAGMA wal_checkpoint(TRUNCATE)` 回收膨胀空间；退出前执行安全 checkpoint 截断 WAL。
+
+验证结果（Windows x64）：
+- `pnpm typecheck` 通过；`pnpm build` 生产构建通过。
+- 单元测试：28 个测试文件 281/282 通过，新增 `tests/window-ops.test.ts`（6 项：最小化唤起顺序、隐藏窗口、销毁保护、60 秒 3 次限频器、诊断日志白名单与轮转）和 `tests/index-compact.test.ts`（2 项：无变更刷新零重写与增删改差量同步、旧膨胀索引自动瘦身与 WAL 截断）；`tests/core.test.ts`（36 项，含索引损坏重建与锁占用自动恢复）与 `tests/save-perf.test.ts`（4 项）全部通过。唯一失败项为既有 `tests/platform.test.ts` 中的 Mac Chrome 路径断言（Windows 下 `path.join` 输出反斜杠，与本次改动无关）。
+- 真实 Electron 窗口专项：`desktop-window-recovery`（新增：最小化经菜单还原、重新加载界面并保护未保存正文、诊断日志落盘、`render-process-gone` 自动恢复）、`desktop-recovery`、`desktop-clean-exit`、`desktop`、`desktop-income`、`desktop-perf`（2000 条合成记忆 + 30 张图：启动 921ms，搜索按键最大 55ms，编辑按键最大 7ms，0 长任务、0 掉帧）全部通过。
+- Windows 免安装包：`release/XMemeory-0.8.1-portable-windows-20261220-143202/`，含解压目录 `XMemeory-0.8.1/`（238 个文件，`XMemeory.exe` 版本 `0.8.1`，未签名，SHA-256：`6C2705E08A9E360EAAE4792C6511FBABD5650676555D19C7AFD79959884DBCAE`）与 `XMemeory-0.8.1-portable-win-x64.zip`（175,821,691 字节，约 167.7 MiB，SHA-256：`80344941E5FBDCC0B3556703ECD92AD8D4C428F05A9E43EAD93849A64645758E`）。使用打包版 `XMemeory.exe` 运行 `desktop-window-recovery`、`desktop-recovery`、`desktop-clean-exit`、`desktop` 四项冒烟测试全部通过。免安装包仅保留在本机，未上传 GitHub Release。
+
+已知限制：
+- 本次验证在 Windows x64 完成，Mac（Apple Silicon）未回归。
+- Windows 免安装包未签名；历史已知的 `tests/platform.test.ts` Mac 路径断言在 Windows 上仍需在 Mac 环境或后续跨平台专项中处理。
+
 ## v0.8.0 「生财」收入台账与月度/年度统计（2026-11-04）
 
 当前版本功能：

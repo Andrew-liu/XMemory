@@ -1,6 +1,6 @@
 {
   "name": "xmemeory",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": true,
   "description": "本地优先的 X 灵感、记忆与创作工作区",
   "license": "MIT",
@@ -17,6 +17,7 @@
     "test:topics": "tsx tests/desktop-topics.ts",
     "test:calendar": "tsx tests/desktop-calendar.ts",
     "test:recovery": "tsx tests/desktop-recovery.ts",
+    "test:window-recovery": "tsx tests/desktop-window-recovery.ts",
     "test:clean-exit": "tsx tests/desktop-clean-exit.ts",
     "test:memory": "tsx tests/desktop-memory.ts",
     "test:themes": "tsx tests/desktop-themes.ts",

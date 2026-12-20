@@ -1,5 +1,155 @@
 # XMemeory 设计方案
 
+## v0.8.1 — 窗口唤醒、GPU/渲染异常恢复与本地索引体积治理（已确认，2026-12-20）
+
+状态：已确认（2026-12-20）。确认范围：①统一窗口唤起逻辑（`showWindow` 修复最小化无法恢复）；②GPU/渲染异常监听与自动恢复、托盘/菜单「重新加载界面」入口及本机轻量诊断日志 `diagnostics.jsonl`；③SQLite 本地索引差量同步、WAL 上限与自动瘦身治理；④更新版本号至 `0.8.1`，完成测试后构建 Windows 免安装包并提交发布 `v0.8.1`。
+
+### 背景与目标
+
+在 Windows 本机日常运行 v0.8.0 便携版过程中，实际定位到三类影响桌面端稳定性和流畅度的问题：
+1. **托盘/菜单无法唤起最小化窗口**：`src/main/index.ts` 中系统托盘点击、托盘菜单「打开 XMemeory」、应用菜单「显示窗口」及 `activate` 仅调用 `win.show()`，缺少 `if (win.isMinimized()) win.restore()` 和 `win.focus()`。当窗口处于最小化状态时，点击托盘图标无法恢复窗口，用户体感与程序卡死一致。
+2. **GPU 合成子进程或渲染进程异常时缺少自动恢复与人工恢复入口**：实测中主进程与渲染进程仍在正常执行（后台同步与 React 刷新正常），但 Chromium GPU 进程卡死停滞，导致页面画面冻结、点击无任何反馈。目前主进程未监听 `child-process-gone`、`render-process-gone`、`unresponsive` / `responsive`，既没有安全重载恢复机制与诊断日志，也没有托盘/菜单一键「重新加载界面」入口。
+3. **本地 SQLite 索引与 WAL 体积异常膨胀及重复全量重建**：实测资料库全部 Markdown 原文仅 7.1 MiB（1,372 篇），但 `.xmemeory/local/index.sqlite`（113 MiB）与 `index.sqlite-wal`（129 MiB）合计膨胀至 242 MiB，且主进程运行期间磁盘 I/O 与内核态 CPU 开销偏高。根因在于 `Library.updateIndex()` 每次调用 `refresh()`（含每次启动）都会无条件 `DELETE FROM search` 再全量重建全部 FTS5 trigram 索引，且 WAL 模式从未配置大小上限、从未执行 `wal_checkpoint(TRUNCATE)`、FTS5 `optimize` 或碎片整理 `VACUUM`。
+
+目标：在不改变资料库 Markdown 格式（`schemaVersion 2`）与现有功能交互的前提下，一次性修复上述三类桌面端稳定性与性能隐患，使窗口唤醒可靠、GPU/渲染异常可观测且可无损恢复、本地 SQLite 索引按需增量更新且体积可控。
+
+### 功能范围与非目标
+
+#### 功能范围
+1. **统一窗口唤起逻辑（修复最小化无法恢复）**
+   - 抽象统一的窗口显示与恢复辅助函数 `showWindow(win)`：若窗口未销毁，先在 `isMinimized()` 时调用 `restore()`，再依次调用 `show()` 和 `focus()`。
+   - 系统托盘左键点击、托盘右键「打开 XMemeory」、应用菜单「显示窗口」、`second-instance`、`activate` 以及关闭保存失败回显，全部统一走该逻辑。
+2. **GPU/渲染异常监听、安全重载与轻量诊断日志**
+   - **轻量诊断日志**：在 `userData` 目录写入 `diagnostics.jsonl`（JSON Lines），仅记录时间戳、版本号、事件类型及技术状态字段（如 `reason`、`exitCode`、整理前后字节数），绝不写入任何笔记正文、标题、文件路径、URL 或凭据；单文件超过 512 KiB 自动轮转保留 1 份 `diagnostics.prev.jsonl`。
+   - **渲染进程异常自动恢复**：监听 `win.webContents.on('render-process-gone')`，忽略正常退出（`clean-exit`）及退出流程中触发的事件；记录诊断日志并重置 `rendererDirty = false`，60 秒内最多自动重新加载主界面 3 次；超过上限停止循环，弹非阻塞提示框告知用户可手动重载或退出。
+   - **GPU / 子进程异常监听**：监听 `app.on('child-process-gone')`，记录诊断日志；当 `type === 'GPU'` 且主窗口存活可见时，自动触发 `win.webContents.invalidate()` 促使新拉起的 GPU 进程立即重绘当前窗口，减少残留旧帧或黑屏。
+   - **页面无响应检测**：监听 `win.on('unresponsive')` / `win.on('responsive')`，记录诊断日志；若连续 5 秒仍未恢复响应且非退出中、未有同类提示框，弹出一次非阻塞对话框提供「继续等待」与「重新加载界面」选项；恢复响应后自动取消延迟弹窗。
+   - **人工一键恢复入口**：在应用菜单「XMemeory」和系统托盘右键菜单新增 **「重新加载界面」**。点击时先检查 `rendererDirty`：无未保存正文直接安全重载界面；有未保存正文先走既有 `ensureSaved()` 保护流程（10 秒保存确认或另存恢复副本），不静默丢失用户编辑。
+3. **本地 SQLite 索引差量同步与体积治理**
+   - **按条目摘要差量更新**：在 `index.sqlite` 新增元数据表 `indexed_notes(id TEXT PRIMARY KEY, digest TEXT NOT NULL)`，记录每条已索引笔记的检索文本哈希。
+   - `updateIndex()` 仅对新增、摘要变化或已移除的条目执行 FTS5 增删，不再每次启动或 `refresh()` 全量清空重建；当全库条目摘要完全一致时实现 0 次 FTS5 写入。
+   - `indexOne()` 增量更新单条笔记时同步更新 `indexed_notes`，保持单条保存不触发全量刷新也不执行 `VACUUM`。
+   - **WAL 上限与自动瘦身**：打开索引后设置 `PRAGMA synchronous=NORMAL;` 与 `PRAGMA journal_size_limit=8388608;`（8 MiB）；在首次从无 `indexed_notes` 的旧索引升级、批量同步变更后检测到空闲页占比过高（`freelist_count / page_count > 0.25` 且库文件 > 16 MiB）或 `-wal` > 16 MiB 时，自动执行 FTS5 `optimize`、`VACUUM` 与 `PRAGMA wal_checkpoint(TRUNCATE)` 回收膨胀空间。
+   - `Library.close()` 关闭数据库连接前尝试执行一次 `PRAGMA wal_checkpoint(TRUNCATE)`，确保退出后 WAL 截断归位。
+
+#### 非目标
+- 不更改资料库目录结构、Markdown Front Matter 字段、Obsidian 兼容规则或 GitHub 同步协议（`schemaVersion` 保持为 `2`）。
+- 不默认关闭 Chromium 硬件加速（避免拖慢正常设备的滚动与渲染质量）；仅预留可选环境变量 `XMEMEORY_DISABLE_GPU=1` 供极端显卡驱动问题时应急排查。
+- 不改变前端全文搜索（`Library.search`）的匹配规则与排序语义，也不在本次版本引入外部崩溃上报服务或遥测。
+
+### 主要使用流程
+
+1. **最小化后从托盘恢复**：用户点击窗口最小化按钮后，点击右下角系统托盘图标或右键选择「打开 XMemeory」→ 窗口立即从最小化还原并置顶聚焦，不再出现“点托盘毫无反应”。
+2. **页面画面异常/无响应时恢复**：
+   - 若渲染进程异常退出：应用自动记录 `diagnostics.jsonl` 并在 60 秒 3 次限频内自动重新加载界面；
+   - 若 GPU 进程异常重启：应用记录日志并自动触发窗口重绘；
+   - 若页面持续无响应超过 5 秒：弹出非阻塞提示框，用户可选择「继续等待」或「重新加载界面」；
+   - 若 GPU 合成卡死但托盘仍可用：用户右键托盘选择「重新加载界面」，无未保存正文时立即重载恢复，有未保存正文时先保存确认或另存恢复副本再重载。
+3. **本地索引自动瘦身与快速启动**：
+   - 升级到 v0.8.1 后首次打开现有资料库：检测到旧 `index.sqlite` 缺少 `indexed_notes` 表，一次性完成干净重建、`VACUUM` 与 `wal_checkpoint(TRUNCATE)`，将历史膨胀的 200+ MiB 索引与 WAL 压缩至正常体积；
+   - 后续每次重启应用或无实质变动的刷新：比对 `indexed_notes` 摘要全部命中，跳过 FTS5 重写，实现快速冷启动与低磁盘写入。
+
+### 技术方案与模块职责
+
+- `src/main/window-ops.ts`（新）：
+  - 导出纯函数/轻量封装 `showWindow(win)`，统一处理销毁判断、`isMinimized() -> restore()`、`show()`、`focus()`。
+  - 导出 `RecoveryLimiter`（滑动窗口限频器，默认 60 秒最多 3 次自动重载），便于单元测试精确验证边界。
+  - 导出 `DiagnosticsLog`（只写技术事件到 `diagnostics.jsonl`，限制单文件 512 KiB 轮转至 `diagnostics.prev.jsonl`，严格白名单字段防隐私泄露）。
+- `src/main/index.ts`：
+  - 若 `process.env.XMEMEORY_DISABLE_GPU === '1'`，在 `app.whenReady()` 前调用 `app.disableHardwareAcceleration()`。
+  - 提取 `loadMainWindow()` 与 `reloadMainWindow(reason)` 统一处理首次加载、自动恢复与用户手动「重新加载界面」。
+  - 所有窗口唤醒入口（托盘点击、托盘菜单、应用菜单、`second-instance`、`activate`、保存失败回显）全部改用 `showWindow(win)`。
+  - 托盘右键菜单与应用菜单「XMemeory」新增「重新加载界面」。
+  - 挂载 `app.on('child-process-gone')`、`win.webContents.on('render-process-gone')`、`win.on('unresponsive')`、`win.on('responsive')`，接入 `RecoveryLimiter` 与 `DiagnosticsLog`。
+- `src/main/library.ts`：
+  - 提取 `indexText(n: Note)` 统一构造检索文本；在 `updateIndex()` 中创建 `indexed_notes(id TEXT PRIMARY KEY, digest TEXT NOT NULL)`。
+  - 区分“首次升级/空元数据全量整理”与“常规差量同步”：
+    - 若 `indexed_notes` 为空但 `search` 已有记录（老版本膨胀库升级），清空 `search` 重建并标记需要整理；
+    - 常规路径读取 `indexed_notes` 为 `Map<string, string>`，仅删除已移除或变更的 `id`，仅插入新增或变更的 `id`，并同步更新 `indexed_notes`；无任何变更时不执行任何写入事务。
+  - `indexOne(n)` 在同一 `BEGIN IMMEDIATE` 事务中同步更新 `search` 与 `indexed_notes`。
+  - 新增 `compactIndex(force?: boolean)`：受控执行 `PRAGMA wal_checkpoint(TRUNCATE)`，按阈值（空闲页占比 > 25% 且库 > 16 MiB，或 WAL > 16 MiB，或 `force`）执行 `INSERT INTO search(search) VALUES('optimize')`、`VACUUM` 与再次 `wal_checkpoint(TRUNCATE)`。
+  - 在 `openIndex()` / `updateIndex()` 中设置 `PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608;`；在 `close()` 中关闭前执行安全 checkpoint。
+
+### 涉及的接口和数据结构
+
+1. **`diagnostics.jsonl` 记录格式**（仅本机 `userData` 目录，不参与同步）：
+```ts
+export interface DiagnosticEntry {
+  at: string          // ISO-8601 UTC 时间
+  version: string     // 应用版本，如 "0.8.1"
+  event:
+    | 'render-process-gone'
+    | 'child-process-gone'
+    | 'window-unresponsive'
+    | 'window-responsive'
+    | 'auto-reload'
+    | 'auto-reload-exhausted'
+    | 'manual-reload'
+  reason?: string     // Chromium 退出原因，如 "crashed" / "oom" / "killed"
+  processType?: string // 子进程类型，如 "GPU" / "Utility"
+  exitCode?: number
+}
+```
+2. **SQLite 索引表结构（`.xmemeory/local/index.sqlite`）**：
+```sql
+CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, text TEXT);
+CREATE TABLE IF NOT EXISTS indexed_notes (id TEXT PRIMARY KEY, digest TEXT NOT NULL);
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED, text, tokenize="trigram");
+```
+3. **无新增 IPC 接口或前端公开数据结构变更**：前端 `Snapshot`、`Note`、`Settings` 及 `window.xm` 接口完全保持向后兼容。
+
+### 异常与边界处理
+
+1. **重载期间的未保存正文保护**：手动触发「重新加载界面」时若 `rendererDirty === true`，必须先经 `ensureSaved()`（等待保存确认或提示另存恢复副本）；若已有 `closing === true` 正在关闭/重载，忽略重入防止并发弹窗。
+2. **渲染进程崩溃循环保护**：若渲染进程在 60 秒内崩溃达 3 次，停止自动重载并弹非阻塞提示，防止陷入无限白屏闪退循环。
+3. **窗口销毁竞态**：所有事件回调（`unresponsive` 5 秒定时器、`child-process-gone` 重绘、托盘点击）均先校验 `win && !win.isDestroyed()` 及 `!quitting`。
+4. **SQLite 被其他进程占用**：`updateIndex()` 差量写入仍使用 `BEGIN IMMEDIATE`，遇到 `locked/busy` 时完整保留既有回滚、状态栏提示和 3 次指数退避重试；`compactIndex()` 的 checkpoint/vacuum 失败时静默跳过，绝不抛出未捕获异常影响读写。
+5. **诊断日志写入失败**：磁盘只读或权限受限时静默忽略日志错误，不影响正常启动与恢复流程；轮转时避免临时文件残留。
+
+### 兼容性及数据迁移影响
+
+- **零数据迁移风险**：不修改 Markdown 文件、`manifest.json`（保持 `schemaVersion: 2`）及同步格式，与 v0.7.x / v0.8.0 设备完全互通。
+- **旧索引平滑升级**：现有用户（如当前 242 MiB 膨胀库）启动 v0.8.1 时自动检测并原地整理 `index.sqlite` 与 `-wal`；若旧索引损坏仍沿用既有的 `.corrupt-<时间>` 备份并重建策略。
+- **跨平台兼容**：`showWindow`、`child-process-gone`、`render-process-gone`、`unresponsive` 及 SQLite 整理逻辑同时兼容 Windows 与 macOS。
+
+### 阶段任务
+
+1. 完成 v0.8.1 详细设计写入 `Design.md` 并与用户确认方案范围。
+2. 实现 `src/main/window-ops.ts`（`showWindow`、`RecoveryLimiter`、`DiagnosticsLog`）并接入 `src/main/index.ts`（窗口唤起修复、异常监听与自动恢复、托盘/菜单「重新加载界面」）。
+3. 实现 `src/main/library.ts` 的 SQLite 差量索引、WAL 上限与自动瘦身整理。
+4. 编写单元测试与真实 Electron 桌面专项测试，验证全部新增逻辑并回归既有测试。
+5. 核对版本号（`package.json` 升至 `0.8.1`）、`README.md` 与 `ChangeLog.md`，执行打包验证（如需）并按规范提交 GitHub 与打 `v0.8.1` tag。
+
+### 功能测试用例和验收标准
+
+#### 单元测试
+1. **`showWindow` 行为测试**：最小化窗口调用 `showWindow` 时依次触发 `restore()` → `show()` → `focus()`；隐藏但未最小化窗口不调用 `restore()`，仅调用 `show()` → `focus()`；已销毁或空引用安全空操作。
+2. **`RecoveryLimiter` 限频测试**：60 秒窗口内第 1、2、3 次允许自动恢复，第 4 次拒绝；窗口过期后重新允许恢复。
+3. **`DiagnosticsLog` 日志与轮转测试**：正常写入合法 JSONL 行；超 512 KiB 自动轮转至 `diagnostics.prev.jsonl` 且新文件从头写入；仅保留白名单字段。
+4. **SQLite 差量索引与体积治理测试**：
+   - 无变更 `refresh()` 不重写 `search` 表（0 次写入，索引内容准确）；
+   - 新增、编辑、删除笔记后 `refresh()` 与 `indexOne()` 精确同步 `search` 与 `indexed_notes`；
+   - 模拟旧版无 `indexed_notes` 且多次全量重建膨胀的数据库，重新打开后自动清理并执行 `VACUUM` + `wal_checkpoint(TRUNCATE)`，文件总体积（主库 + `-wal`）显著下降且 `-wal` 被截断；
+   - `close()` 正常关闭后 `-wal` 被截断；
+   - 既有索引损坏重建测试与锁占用 3 次重试测试（`tests/core.test.ts`、`tests/save-perf.test.ts`）全部通过。
+
+#### 桌面专项测试（真实 Electron 窗口）
+5. **最小化恢复专项**：真实窗口最小化（`win.minimize()`）后触发窗口唤起逻辑，断言 `isMinimized() === false` 且 `isVisible() === true`。
+6. **「重新加载界面」与异常恢复专项**：
+   - 触发菜单/重载入口后，页面成功重新加载、内容完好且 `diagnostics.jsonl` 记录 `manual-reload`；
+   - 存在未保存正文时触发重载，先完成保存确认（或保留内容）不丢正文；
+   - 模拟 `render-process-gone` 后窗口自动恢复可用且写入 `diagnostics.jsonl`。
+7. **全量回归**：`pnpm typecheck`、`pnpm test`、`pnpm build`，以及 `desktop`、`desktop-recovery`、`desktop-clean-exit`、`desktop-perf`、`desktop-income` 等桌面专项测试全部通过。
+
+#### 验收标准
+- 上述全部单元测试、桌面专项及回归测试均实际运行并通过；
+- 最小化后通过托盘或菜单可直接还原并聚焦窗口；
+- 渲染/GPU 异常有诊断日志，托盘与菜单均提供安全「重新加载界面」入口；
+- SQLite 索引在无变更刷新时零重写，升级后自动回收历史膨胀体积并控制 WAL 上限；
+- `package.json`、`Design.md`、`ChangeLog.md`、Git 提交与 `v0.8.1` tag 保持一致。
+
+---
+
 ## v0.8.0 — 「生财」收入台账与月度/年度统计（已确认，2026-11-04）
 
 状态：已确认（2026-11-04）。确认范围：①支持人民币（`CNY ¥`）与美元（`USD $`）双币种及参考汇率折算；②按每笔收入的归属日期计入对应月度/年度统计；③采用「台账明细 / 统计报表 / 记一笔」视图切换，右侧详情栏默认收起；④「记一笔」采用占满工作区的竖版独立页面（不使用居中贴纸式外框卡片）；⑤三态按钮（`已确定` / `已完成` / `已到账`）与状态筛选标签均使用实心高对比配色。

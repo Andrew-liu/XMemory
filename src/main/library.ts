@@ -100,6 +100,11 @@ export function ensureObsidianConfig(root: string) {
   atomic(path.join(dir, 'app.json'), JSON.stringify({ attachmentFolderPath: ATTACHMENTS, newLinkFormat: 'relative', useMarkdownLinks: true }, null, 2))
 }
 export const folders: Record<Kind, string> = { inspiration: 'inspirations', memory: 'memories', draft: 'drafts', topic: 'topics', income: 'incomes' }
+const INDEX_WAL_LIMIT_BYTES = 8 * 1024 * 1024
+const INDEX_COMPACT_WAL_BYTES = 16 * 1024 * 1024
+const INDEX_COMPACT_DB_BYTES = 16 * 1024 * 1024
+const INDEX_SCHEMA_SQL = `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=${INDEX_WAL_LIMIT_BYTES}; CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, text TEXT); CREATE TABLE IF NOT EXISTS indexed_notes (id TEXT PRIMARY KEY, digest TEXT NOT NULL); CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED, text, tokenize="trigram");`
+const indexText = (n: Note) => [n.title, n.body, n.tags.join(' '), n.author, n.source, n.instruction, n.incomeCategory].join('\n')
 export class Library {
   notes = new Map<string, Note>()
   conflicts = new Map<string, Conflict>()
@@ -173,7 +178,10 @@ export class Library {
     catch { this.errors.push('文件刷新失败，请检查资料库访问权限；已有内容仍保留') }
     this.changed()
   }
-  async close() { if (this.closed) return; this.closed = true; clearTimeout(this.timer); clearTimeout(this.indexTimer); await this.watcher?.close(); this.db.close() }
+  async close() { if (this.closed) return; this.closed = true; clearTimeout(this.timer); clearTimeout(this.indexTimer); await this.watcher?.close(); this.checkpointIndex(); this.db.close() }
+  checkpointIndex() {
+    try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch { /* Best-effort WAL truncation on shutdown. */ }
+  }
   private loadFile(kind: Kind, file: string, previous: Map<string, Note>): Note | undefined {
     const target = safePath(this.root, file)
     if (lstatSync(target).size > 8 * 1024 * 1024) { this.errors.push(`${file} 超出正文大小限制`); return undefined }
@@ -235,9 +243,12 @@ export class Library {
   private indexOne(n: Note) {
     let began = false
     try {
+      const text = indexText(n)
+      const digest = hash(text)
       this.db.exec('BEGIN IMMEDIATE'); began = true
       this.db.prepare('DELETE FROM search WHERE id = ?').run(n.id)
-      this.db.prepare('INSERT INTO search(id,text) VALUES (?,?)').run(n.id, [n.title, n.body, n.tags.join(' '), n.author, n.source, n.instruction, n.incomeCategory].join('\n'))
+      this.db.prepare('INSERT INTO search(id,text) VALUES (?,?)').run(n.id, text)
+      this.db.prepare('INSERT OR REPLACE INTO indexed_notes(id,digest) VALUES (?,?)').run(n.id, digest)
       this.db.exec('COMMIT')
     } catch {
       if (began) { try { this.db.exec('ROLLBACK') } catch { /* Fall back to a full rebuild below. */ } }
@@ -306,18 +317,79 @@ export class Library {
     this.indexRetries = 0
     this.updateIndex()
   }
+  private compactIndex(force = false, changed = false) {
+    if (this.closed) return
+    try {
+      const file = privatePath(this.root, 'local', 'index.sqlite')
+      const wal = `${file}-wal`
+      const dbBytes = existsSync(file) ? lstatSync(file).size : 0
+      const walBytes = existsSync(wal) ? lstatSync(wal).size : 0
+      const pageCount = Number((this.db.prepare('PRAGMA page_count').get() as { page_count?: number } | undefined)?.page_count || 0)
+      const freelist = Number((this.db.prepare('PRAGMA freelist_count').get() as { freelist_count?: number } | undefined)?.freelist_count || 0)
+      const fragmented = pageCount > 0 && freelist / pageCount > 0.25 && dbBytes > INDEX_COMPACT_DB_BYTES
+      const largeWal = walBytes > INDEX_COMPACT_WAL_BYTES
+      if (force || fragmented || largeWal) {
+        this.db.exec("INSERT INTO search(search) VALUES('optimize');")
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+        if (force || fragmented || dbBytes > INDEX_COMPACT_DB_BYTES * 2) {
+          this.db.exec('VACUUM;')
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+        }
+        return
+      }
+      if (changed || walBytes > INDEX_WAL_LIMIT_BYTES) this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+    } catch { /* Compaction is best-effort and never breaks note reads or writes. */ }
+  }
   private updateIndex() {
     if (this.closed) return
     clearTimeout(this.indexTimer)
     let began = false
     try {
-      this.db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, text TEXT); CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED, text, tokenize="trigram");')
-      this.db.exec('BEGIN IMMEDIATE')
-      began = true
-      this.db.exec('DELETE FROM search; DELETE FROM documents;')
-      const stmt = this.db.prepare('INSERT INTO search(id,text) VALUES (?,?)')
-      for (const n of this.notes.values()) stmt.run(n.id, [n.title, n.body, n.tags.join(' '), n.author, n.source, n.instruction, n.incomeCategory].join('\n'))
-      this.db.exec('COMMIT')
+      this.db.exec(INDEX_SCHEMA_SQL)
+      const existingRows = this.db.prepare('SELECT id, digest FROM indexed_notes').all() as Array<{ id: string; digest: string }>
+      const existing = new Map(existingRows.map(row => [row.id, row.digest]))
+      const searchCount = Number((this.db.prepare('SELECT count(*) AS count FROM search').get() as { count?: number } | undefined)?.count || 0)
+      const legacyUpgrade = (existing.size === 0 && searchCount > 0) || searchCount !== existing.size
+      let changed = false
+      if (legacyUpgrade) {
+        this.db.exec('BEGIN IMMEDIATE'); began = true
+        this.db.exec('DELETE FROM search; DELETE FROM documents; DELETE FROM indexed_notes;')
+        const insertSearch = this.db.prepare('INSERT INTO search(id,text) VALUES (?,?)')
+        const insertMeta = this.db.prepare('INSERT OR REPLACE INTO indexed_notes(id,digest) VALUES (?,?)')
+        for (const n of this.notes.values()) {
+          const text = indexText(n)
+          insertSearch.run(n.id, text)
+          insertMeta.run(n.id, hash(text))
+        }
+        this.db.exec('COMMIT'); began = false
+        changed = true
+      } else {
+        const removedIds: string[] = []
+        for (const id of existing.keys()) if (!this.notes.has(id)) removedIds.push(id)
+        const updatedNotes: Array<{ id: string; text: string; digest: string; existed: boolean }> = []
+        for (const n of this.notes.values()) {
+          const text = indexText(n)
+          const digest = hash(text)
+          const prev = existing.get(n.id)
+          if (prev !== digest) updatedNotes.push({ id: n.id, text, digest, existed: prev !== undefined })
+        }
+        if (removedIds.length > 0 || updatedNotes.length > 0) {
+          this.db.exec('BEGIN IMMEDIATE'); began = true
+          const delSearch = this.db.prepare('DELETE FROM search WHERE id = ?')
+          const delMeta = this.db.prepare('DELETE FROM indexed_notes WHERE id = ?')
+          const insertSearch = this.db.prepare('INSERT INTO search(id,text) VALUES (?,?)')
+          const insertMeta = this.db.prepare('INSERT OR REPLACE INTO indexed_notes(id,digest) VALUES (?,?)')
+          for (const id of removedIds) { delSearch.run(id); delMeta.run(id) }
+          for (const item of updatedNotes) {
+            if (item.existed) delSearch.run(item.id)
+            insertSearch.run(item.id, item.text)
+            insertMeta.run(item.id, item.digest)
+          }
+          this.db.exec('COMMIT'); began = false
+          changed = true
+        }
+      }
+      this.compactIndex(legacyUpgrade, changed)
       this.errors = this.errors.filter(message => !message.startsWith('本地索引：'))
     } catch (e) {
       if (began) { try { this.db.exec('ROLLBACK') } catch { /* Keep the original failure. */ } }
