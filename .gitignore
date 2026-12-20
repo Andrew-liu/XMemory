@@ -5,3 +5,4 @@ release/
 *.log
 coverage/
 .DS_Store
+snow-video/
